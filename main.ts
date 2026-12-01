@@ -8,8 +8,8 @@ const IN = process.env.MAKEFUN_INPUT_DIR || '/input';
 const OUT = process.env.MAKEFUN_OUTPUT_DIR || '/output';
 
 // Total work for the whole run, shared out over the cubes still to solve (unused work rolls on to the next).
-// 55M nodes is about 22 s on one core locally, under half of the 60 s wall for all ten cubes (room for a slower grader).
-const TOTAL_NODES = 55_000_000;
+// 35M nodes (with the big phase-1 table built first) is about 25 s on one core locally, well under the 60 s wall.
+const TOTAL_NODES = 35_000_000;
 
 function main(): void {
   tables();

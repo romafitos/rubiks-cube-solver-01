@@ -1,6 +1,7 @@
 // Two-phase cube solver tuned for short scrambles: Kociemba's split (reach the subgroup H = <U, D, R2, L2, F2, B2>,
 // then solve inside H) searched with a shrinking total bound, from six views of the cube (three axes, cube and its
-// inverse), so that the shortest split any view offers wins. Every budget is a node count: no clock, no randomness,
+// inverse), so that the shortest split any view offers wins. Phase 1 is pruned by one exact table over twist, flip and
+// slice together, made small enough by symmetry. Every budget is a node count: no clock, no randomness,
 // so the same cube always gets the same answer.
 
 // Corners URF UFL ULB UBR DFR DLF DBL DRB = 0..7; edges UR UF UL UB DR DF DL DB FR FL BL BR = 0..11.
@@ -176,7 +177,7 @@ function prune(na: number, nb: number, ma: Uint16Array, mb: Uint16Array, moves: 
 const ALL = [...Array(18).keys()];
 let T: {
   tw: Uint16Array; fl: Uint16Array; ss: Uint16Array; sl: Uint16Array; sp: Uint16Array; co: Uint16Array; ud: Uint16Array;
-  ts: Int8Array; fs: Int8Array; tf: Int8Array; cs: Int8Array; us: Int8Array;
+  ts: Int8Array; fs: Int8Array; cs: Int8Array; us: Int8Array;
 } | null = null;
 
 export function tables() {
@@ -191,11 +192,138 @@ export function tables() {
   const ud = moveTable(NP, (c, v) => { const p = permUnrank(v, 8); for (let i = 0; i < 8; i++) c.ep[i] = p[i]; }, udOf, P2);
   T = {
     tw, fl, ss, sl, sp, co, ud,
-    ts: prune(NT, NS, tw, sl, ALL), fs: prune(NF, NS, fl, sl, ALL), tf: prune(NT, NF, tw, fl, ALL),
+    ts: prune(NT, NS, tw, sl, ALL), fs: prune(NF, NS, fl, sl, ALL),
     cs: prune(NP, 24, co, sp, P2), us: prune(NP, 24, ud, sp, P2),
   };
   return T;
 }
+
+// ---------------------------------------------------------------- one exact phase-1 table, shrunk by symmetry
+// Phase 1 depends on three coordinates at once (twist, flip, slice). A table over all three is 2187 x 2048 x 495
+// entries, too big; but the 16 symmetries of the cube that keep the U-D axis (turns about it, the half turn that swaps
+// U and D, and the mirror image) give the same phase-1 distance, so flip x slice is folded into 64430 classes, and the
+// table is classes x twist = 141 million bytes. It is filled breadth-first up to depth DEEP; the rest is DEEP + 1.
+
+// Sticker centres in space (x right, y up, z front), each face read row by row as in the 54-letter string.
+const FRAME: number[][][] = [
+  [[0, 1, 0], [1, 0, 0], [0, 0, 1]], [[1, 0, 0], [0, 0, -1], [0, -1, 0]], [[0, 0, 1], [1, 0, 0], [0, -1, 0]],
+  [[0, -1, 0], [1, 0, 0], [0, 0, -1]], [[-1, 0, 0], [0, 0, 1], [0, -1, 0]], [[0, 0, -1], [-1, 0, 0], [0, -1, 0]],
+];
+const SPOT: number[][] = [];
+for (let i = 0; i < 54; i++) {
+  const [n, r, d] = FRAME[(i / 9) | 0], u = (i % 3) - 1, v = (((i % 9) / 3) | 0) - 1;
+  SPOT.push([0, 1, 2].map((k) => 3 * n[k] + 2 * u * r[k] + 2 * v * d[k]));
+}
+const key = (p: number[]): string => p.join(',');
+const SPOT_AT = new Map(SPOT.map((p, i) => [key(p), i]));
+const FACE_AT = new Map(FRAME.map((f, i) => [key(f[0]), i]));
+const apply3 = (M: number[][], p: number[]): number[] => M.map((row) => row[0] * p[0] + row[1] * p[1] + row[2] * p[2]);
+
+/** The 16 matrices of the symmetries that keep the U-D axis, identity first. */
+function symmetries(): number[][][] {
+  const gens = [[[0, 0, 1], [0, 1, 0], [-1, 0, 0]], [[-1, 0, 0], [0, -1, 0], [0, 0, 1]], [[-1, 0, 0], [0, 1, 0], [0, 0, 1]]];
+  const out: number[][][] = [[[1, 0, 0], [0, 1, 0], [0, 0, 1]]];
+  const seen = new Set(out.map((m) => key(m.flat())));
+  for (let i = 0; i < out.length; i++) for (const g of gens) {
+    const m = [0, 1, 2].map((r) => [0, 1, 2].map((c) => out[i][r][0] * g[0][c] + out[i][r][1] * g[1][c] + out[i][r][2] * g[2][c]));
+    if (!seen.has(key(m.flat()))) { seen.add(key(m.flat())); out.push(m); }
+  }
+  return out;
+}
+
+/** The cube as it looks after the whole thing (stickers and colours) goes through the symmetry M. */
+function seenThrough(M: number[][], s: string): string {
+  const o: string[] = [];
+  for (let i = 0; i < 54; i++) {
+    const j = SPOT_AT.get(key(apply3(M, SPOT[i])))!;
+    o[j] = FACE[FACE_AT.get(key(apply3(M, FRAME[FACE.indexOf(s[i])][0])))!];
+  }
+  return o.join('');
+}
+
+const NC = 64430, NFS = NF * NS, DEEP = 8;
+let P3 = new Uint8Array(0), CLS = new Uint32Array(0), TWC = new Uint16Array(0);
+
+function phase1Table(): void {
+  const { tw, fl, sl } = T!;
+  const S = symmetries();
+  if (S.length !== 16) throw new Error('symmetry group');
+  const inv = S.map((m) => S.findIndex((w) => key(w.flat()) === key([0, 1, 2].map((r) => [0, 1, 2].map((c) => m[c][r])).flat())));
+  // How each move looks through each symmetry.
+  const names = MOVES.map((m) => toFacelets(m));
+  const mc = S.map((M) => names.map((n) => names.indexOf(seenThrough(M, n))));
+  if (mc.some((r) => r.some((x) => x < 0))) throw new Error('move symmetry');
+  // Twist through each symmetry, read from stickers.
+  TWC = new Uint16Array(NT * 16);
+  for (let t = 0; t < NT; t++) {
+    const c = identity(); setTwist(c, t); const f = toFacelets(c);
+    for (let s = 0; s < 16; s++) TWC[t * 16 + s] = twistOf(fromFacelets(seenThrough(S[s], f))!);
+  }
+  // Flip x slice through each symmetry: follow a breadth-first tree from the solved state, mapping each move.
+  const fsm = (y: number, m: number): number => fl[((y / NS) | 0) * 18 + m] * NS + sl[(y % NS) * 18 + m];
+  const conj = new Uint32Array(NFS * 16), done = new Uint8Array(NFS), queue = new Uint32Array(NFS);
+  done[0] = 1; let head = 0, tail = 1;
+  while (head < tail) {
+    const y = queue[head++];
+    for (let m = 0; m < 18; m++) {
+      const z = fsm(y, m);
+      if (done[z]) continue;
+      done[z] = 1; queue[tail++] = z;
+      for (let s = 0; s < 16; s++) conj[z * 16 + s] = fsm(conj[y * 16 + s], mc[s][m]);
+    }
+  }
+  // Classes: CLS[y] = class << 4 | s, where symmetry s takes y to its class representative.
+  CLS = new Uint32Array(NFS).fill(0xffffffff);
+  const rep = new Uint32Array(NC), stab: number[][] = [];
+  let nc = 0;
+  for (let y = 0; y < NFS; y++) {
+    if (CLS[y] !== 0xffffffff) continue;
+    if (nc >= NC) throw new Error('class count');
+    rep[nc] = y; const st: number[] = [];
+    for (let s = 0; s < 16; s++) {
+      const z = conj[y * 16 + s];
+      if (CLS[z] === 0xffffffff) CLS[z] = (nc << 4) | inv[s];
+      if (z === y && s > 0) st.push(s);
+    }
+    stab.push(st); nc++;
+  }
+  if (nc !== NC) throw new Error('class count ' + nc);
+  const rmove = new Uint32Array(NC * 18);
+  for (let c = 0; c < NC; c++) for (let m = 0; m < 18; m++) rmove[c * 18 + m] = CLS[fsm(rep[c], m)];
+  // Breadth-first distances over classes x twist.
+  const NONE = DEEP + 1; // not reached within DEEP: also its final value
+  P3 = new Uint8Array(NC * NT).fill(NONE);
+  let front = new Uint32Array(1024), nf = 0;
+  const start = (CLS[0] >>> 4) * NT;
+  P3[start] = 0; front[nf++] = start;
+  for (let d = 0; d < DEEP; d++) {
+    const keep = d + 1 < DEEP;
+    let next = new Uint32Array(keep ? Math.max(1024, nf * 16) : 0), nn = 0;
+    for (let i = 0; i < nf; i++) {
+      const x = front[i], c = (x / NT) | 0, t = x - c * NT;
+      for (let m = 0; m < 18; m++) {
+        const q = rmove[c * 18 + m], c2 = q >>> 4, t2 = TWC[tw[t * 18 + m] * 16 + (q & 15)];
+        const j = c2 * NT + t2;
+        if (P3[j] !== NONE) continue;
+        P3[j] = d + 1;
+        if (keep) { if (nn === next.length) { const g = new Uint32Array(nn * 2); g.set(next); next = g; } next[nn++] = j; }
+        for (const s of stab[c2]) {
+          const k = c2 * NT + TWC[t2 * 16 + s];
+          if (P3[k] === NONE) { P3[k] = d + 1; if (keep) { if (nn === next.length) { const g = new Uint32Array(nn * 2); g.set(next); next = g; } next[nn++] = k; } }
+        }
+      }
+    }
+    front = next; nf = nn;
+  }
+}
+
+/** Exact (up to DEEP) phase-1 distance of twist t, flip f, slice combination a. */
+export const h3 = (t: number, f: number, a: number): number => {
+  const c = CLS[f * NS + a];
+  return P3[(c >>> 4) * NT + TWC[t * 16 + (c & 15)]];
+};
+
+export function bigTable(): void { tables(); if (P3.length === 0) phase1Table(); }
 
 // ---------------------------------------------------------------- search
 
@@ -210,11 +338,11 @@ type View = {
 };
 
 let tw = new Uint16Array(0), fl = tw, sl = tw, ss = tw, sp = tw, co = tw, ud = tw;
-let ts = new Int8Array(0), fs = ts, tf = ts, cs = ts, us = ts;
+let ts = new Int8Array(0), fs = ts, cs = ts, us = ts;
 
 const h1 = (t: number, f: number, a: number): number => {
-  let h = ts[t * NS + a]; const x = fs[f * NS + a], y = tf[t * NF + f];
-  if (x > h) h = x; if (y > h) h = y; return h;
+  const h = ts[t * NS + a], x = fs[f * NS + a];
+  return x > h ? x : h;
 };
 
 function views(c: Cubie): View[] {
@@ -234,7 +362,7 @@ function views(c: Cubie): View[] {
       const v = seen[k], s = sliceOf(v), a = (s / 24) | 0, t = twistOf(v), f = flipOf(v);
       const j1 = (k + 1) % 3, j2 = (k + 2) % 3, o: number[] = [];
       for (const j of [j1, j2]) { const w = seen[j], sw = sliceOf(w); o.push(twistOf(w), flipOf(w), (sw / 24) | 0); }
-      out.push({ t, f, a, s, corner: cornOf(v), ep: v.ep.slice(), h: h1(t, f, a), o, m1: conj[k][j1], m2: conj[k][j2], back: Array.from(conj[k][0]), inv });
+      out.push({ t, f, a, s, corner: cornOf(v), ep: v.ep.slice(), h: Math.max(h1(t, f, a), h3(t, f, a)), o, m1: conj[k][j1], m2: conj[k][j2], back: Array.from(conj[k][0]), inv });
     }
   }
   return out;
@@ -299,8 +427,8 @@ function phase1(t: number, f: number, a: number, togo: number, last: number, dep
     if (fc === last || fc === last - 3) continue;
     const na = sl[a * 18 + m], nt = tw[t * 18 + m];
     if (ts[nt * NS + na] >= togo) continue;
-    const nf = fl[f * 18 + m];
-    if (fs[nf * NS + na] >= togo || tf[nt * NF + nf] >= togo) continue;
+    const nf = fl[f * 18 + m], c = CLS[nf * NS + na];
+    if (P3[(c >>> 4) * NT + TWC[nt * 16 + (c & 15)]] >= togo) continue;
     path[depth] = m;
     phase1(nt, nf, na, togo - 1, fc, depth + 1);
     if (stop) return;
@@ -309,8 +437,8 @@ function phase1(t: number, f: number, a: number, togo: number, last: number, dep
 
 /** The shortest solution found for cube c within `work` search nodes (a first one is always found). */
 export function solve(c: Cubie, work: number): { moves: number[]; nodes: number } {
-  const X = tables();
-  ({ tw, fl, sl, ss, sp, co, ud, ts, fs, tf, cs, us } = X);
+  bigTable(); const X = tables();
+  ({ tw, fl, sl, ss, sp, co, ud, ts, fs, cs, us } = X);
   const vs = views(c).slice(0, CFG.views);
   nodes = 0; budget = work; stop = false; best = 99; bestPath = []; bestView = 0;
   for (let d1 = 0; d1 < best && !stop; d1++) {
